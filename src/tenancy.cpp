@@ -406,7 +406,7 @@ Script* tenant_fork(VRT_CTX, struct vmod_priv* priv, std::string_view name,
 		    (int)name.size(), name.data());
 		return nullptr;
 	}
-	return entry->tenant->vmfork(ctx, entry->backends, debug, permanent);
+	return entry->tenant->vmfork(ctx, entry->tenant, entry->backends, debug, permanent);
 }
 } // rvs
 
@@ -448,6 +448,7 @@ void finalize_tenants_impl(VRT_CTX, struct vmod_priv* priv)
 	auto* reg = registry(priv);
 	if (reg == nullptr)
 		return;
+	SandboxTenant::use_request_trees(ctx);
 	prune_index();
 	try {
 		/* Every pending tenant finds its backends before any is loaded,

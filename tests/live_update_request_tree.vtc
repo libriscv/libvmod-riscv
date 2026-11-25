@@ -1,0 +1,127 @@
+varnishtest "RISC-V: a backend request forks the program its client request forked"
+
+feature cmd "nm -D ${varnishd} | grep -q ' VRT_priv_tree$'"
+
+shell {
+for v in v1 v2; do
+cat >${tmpdir}/${testname}_$v.cpp <<-EOF
+#include "riscv_api.hpp"
+
+static void on_recv(int)
+{
+	decision("$v", 2, 0);
+}
+
+static void on_backend_fetch(int, int)
+{
+	forge(NOT_CACHED, [] {
+		static const char mime[] = "text/plain";
+		static const char text[] = "$v";
+		sys_response(200, mime, sizeof(mime)-1, text, sizeof(text)-1);
+	});
+}
+
+void start(int, char**) {
+	register_callback(4, (void(*)())on_backend_fetch);
+	wait_for_requests(on_recv);
+}
+EOF
+bash ${testdir}/build.sh ${tmpdir}/${testname}_$v.cpp ${testdir} ${tmpdir}/${testname}_$v
+done
+}
+
+barrier b1 cond 2
+barrier b2 cond 2
+
+server s1 {
+	rxreq
+	barrier b1 sync
+	barrier b2 sync
+	txresp -body "s1"
+} -start
+
+varnish v1 -vcl+backend {
+	vcl 4.1;
+	import riscv;
+
+	sub vcl_init {
+		riscv.embed_tenants("""{
+			"xpizza.com": {
+				"filename": "${tmpdir}/${testname}_v1",
+				"group": "test"
+			}
+		}""");
+		riscv.finalize_tenants();
+	}
+
+	sub vcl_recv {
+		if (req.url == "/update") {
+			if (!riscv.live_update_file("xpizza.com", "${tmpdir}/${testname}_v2")) {
+				return (synth(500));
+			}
+			return (synth(200));
+		}
+		if (!riscv.fork("xpizza.com")) {
+			return (synth(403));
+		}
+		riscv.vcall(ON_REQUEST);
+		set req.http.X-Front = riscv.want_result();
+		return (hash);
+	}
+
+	sub vcl_backend_fetch {
+		if (bereq.http.X-Origin) {
+			set bereq.backend = s1;
+		} elsif (riscv.fork("xpizza.com")) {
+			riscv.vcall(ON_BACKEND_FETCH);
+			set bereq.backend = riscv.vm_backend();
+		}
+	}
+
+	sub vcl_backend_response {
+		set beresp.uncacheable = true;
+		set beresp.ttl = 10s;
+	}
+
+	sub vcl_deliver {
+		set resp.http.X-Front = req.http.X-Front;
+	}
+} -start
+
+client c1 {
+	txreq -url "/obj" -hdr "Host: xpizza.com" -hdr "X-Origin: 1"
+	rxresp
+	expect resp.status == 200
+	expect resp.body == "s1"
+} -start
+
+barrier b1 sync
+
+client c2 {
+	txreq -url "/obj" -hdr "Host: xpizza.com"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Front == "v1"
+	expect resp.body == "v1"
+} -start
+
+varnish v1 -expect busy_sleep == 1
+
+client c3 {
+	txreq -url "/update"
+	rxresp
+	expect resp.status == 200
+} -run
+
+barrier b2 sync
+
+client c1 -wait
+client c2 -wait
+
+client c4 {
+	txreq -url "/fresh" -hdr "Host: xpizza.com"
+	rxresp
+	expect resp.status == 200
+	expect resp.http.X-Front == "v2"
+	expect resp.body == "v2"
+} -run

@@ -16,8 +16,10 @@ struct SandboxTenant
 	using ghandler_t = std::function<void(Script&)>;
 
 	/* Fork for this task, with the backends its VCL found for the tenant */
-	Script* vmfork(const vrt_ctx*, std::span<const director* const> backends,
+	Script* vmfork(const vrt_ctx*, const std::shared_ptr<SandboxTenant>& self,
+		std::span<const director* const> backends,
 		bool debug, bool permanent = false);
+	static void use_request_trees(const vrt_ctx*);
 
 	/* Permanent VMs (riscv.permanent_fork()): forks that outlive their
 	   task. Each worker thread keeps a few idle ones, which are reset

@@ -19,6 +19,18 @@ extern "C" void mi_stats_print_out (mi_output_fun* out, void* arg);
 #include "timing.hpp"
 #endif
 
+#ifdef VARNISH_PLUS
+extern "C" {
+struct vmod_priv_tree;
+typedef int vmod_priv_tree_init_f(VRT_CTX, struct vmod_priv *, void *);
+__attribute__((weak)) struct vmod_priv_tree *
+	VRT_priv_tree(VRT_CTX, const void *vmod_id);
+__attribute__((weak)) const struct vmod_priv *
+	VRT_priv_tree_get(VRT_CTX, struct vmod_priv_tree *, vmod_priv_tree_init_f *, void *);
+__attribute__((weak)) void VPI_priv_tree_use(VRT_CTX);
+}
+#endif
+
 namespace rvs {
 #ifdef ENABLE_TIMING
 static Timing timing_constr {"constructor"};
@@ -347,9 +359,78 @@ static void add_vcl_backends(Script* script, std::span<const VCL_BACKEND> backen
 		script->directors().manage(dir, 0);
 }
 
-Script* SandboxTenant::vmfork(VRT_CTX, std::span<const VCL_BACKEND> backends,
-	bool debug, bool permanent)
+#ifdef VARNISH_PLUS
+
+struct TreePins
 {
+	struct Pin {
+		std::shared_ptr<SandboxTenant> tenant;
+		std::shared_ptr<MachineInstance> program;
+		bool debug;
+	};
+	std::mutex mtx;
+	std::vector<Pin> pins;
+};
+static const char tree_pins_key = 0;
+
+static void TreePinsFree(void* priv) {
+	delete static_cast<TreePins*>(priv);
+}
+static int TreePinsInit(VRT_CTX, struct vmod_priv* priv, void*)
+{
+	(void)ctx;
+	priv->priv = new (std::nothrow) TreePins;
+	priv->free = TreePinsFree;
+	return priv->priv == nullptr;
+}
+
+void SandboxTenant::use_request_trees(VRT_CTX)
+{
+	if (VPI_priv_tree_use != nullptr && VRT_priv_tree != nullptr
+		&& VRT_priv_tree_get != nullptr)
+		VPI_priv_tree_use(ctx);
+}
+
+static std::shared_ptr<MachineInstance>
+task_program(VRT_CTX, const std::shared_ptr<SandboxTenant>& tenant, bool debug)
+{
+	auto current = rvs::atomic_load(debug ? &tenant->debug_program : &tenant->program);
+	if (VRT_priv_tree == nullptr || VRT_priv_tree_get == nullptr)
+		return current;
+	auto* slot = VRT_priv_tree(ctx, &tree_pins_key);
+	if (slot == nullptr)
+		return current;
+	const auto* priv = VRT_priv_tree_get(ctx, slot, TreePinsInit, nullptr);
+	if (priv == nullptr)
+		return current;
+	auto* tree = static_cast<TreePins*>(priv->priv);
+	std::scoped_lock lock(tree->mtx);
+	for (const auto& pin : tree->pins) {
+		if (pin.tenant == tenant && pin.debug == debug)
+			return pin.program;
+	}
+	if (current != nullptr)
+		tree->pins.push_back({tenant, current, debug});
+	return current;
+}
+#else
+void SandboxTenant::use_request_trees(VRT_CTX)
+{
+	(void)ctx;
+}
+
+static std::shared_ptr<MachineInstance>
+task_program(VRT_CTX, const std::shared_ptr<SandboxTenant>& tenant, bool debug)
+{
+	(void)ctx;
+	return rvs::atomic_load(debug ? &tenant->debug_program : &tenant->program);
+}
+#endif
+
+Script* SandboxTenant::vmfork(VRT_CTX, const std::shared_ptr<SandboxTenant>& self,
+	std::span<const VCL_BACKEND> backends, bool debug, bool permanent)
+{
+	assert(self.get() == this);
 	auto* priv_task = VRT_priv_task(ctx, get_priv_key(ctx));
 	if (!priv_task->priv)
 	{
@@ -357,10 +438,12 @@ Script* SandboxTenant::vmfork(VRT_CTX, std::span<const VCL_BACKEND> backends,
 		TIMING_LOCATION(t0);
 	#endif
 		std::shared_ptr<MachineInstance> prog;
-		if (LIKELY(!debug))
-			prog = rvs::atomic_load(&this->program);
-		else
-			prog = rvs::atomic_load(&this->debug_program);
+		try {
+			prog = task_program(ctx, self, debug);
+		} catch (const std::exception& e) {
+			VRT_fail(ctx, "VM '%s' exception: %s", config.name.c_str(), e.what());
+			return nullptr;
+		}
 		/* First-time tenants could have no program loaded */
 		if (UNLIKELY(prog == nullptr)) {
 			VSLb(ctx->vsl, SLT_VCL_Error,
